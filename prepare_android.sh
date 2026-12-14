@@ -23,6 +23,7 @@ mkdir -p "$SRC"
 rm -f "$SRC"/*.c "$SRC"/*.cpp
 cp "$ROOT"/*.cpp "$ROOT"/*.h "$SRC/"
 cp "$ROOT/app_CMakeLists.txt" "$SRC/CMakeLists.txt"
+cp "$ROOT/app_Android.mk" "$SRC/Android.mk"
 curl -fsSL -o "$SRC/stb_vorbis.c" https://raw.githubusercontent.com/nothings/stb/master/stb_vorbis.c
 
 GRADLE="$BUILD/app/build.gradle"
@@ -36,6 +37,9 @@ sed -i -E 's|<string name="app_name">.*</string>|<string name="app_name">Platypu
 sed -i -E 's/android:screenOrientation="[A-Za-z]+"/android:screenOrientation="sensorLandscape"/' "$MANIFEST"
 sed -i 's/0x00020000/0x00030000/' "$MANIFEST"
 
+echo "== Template =="
+grep -n "ndkBuild\|cmake\|Android.mk\|CMakeLists" "$GRADLE" || true
+ls "$BUILD" "$BUILD/app/jni" || true
 echo "== Hasil patch =="
 grep -n "applicationId\|abiFilters" "$GRADLE" || true
 grep -n "screenOrientation\|glEsVersion" "$MANIFEST" || true
