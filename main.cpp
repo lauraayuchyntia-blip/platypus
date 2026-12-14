@@ -33,6 +33,7 @@ static Audio audio;
 static Font font;
 static std::string gRoot, gPref, gSettingsPath;
 static bool gGameOk = false, gQuit = false;
+static std::vector<std::string> gTried;
 static int gOW = VW, gOH = VH;
 static SDL_Rect gDst = {0, 0, VW, VH};
 static std::string gToast;
@@ -599,8 +600,9 @@ static void stepInt(int& v, int d, int step, int lo, int hi) {
 static void applySettings() { audio.setVolumes(cfg.musicVol, cfg.sfxVol); }
 
 static void buildMenus() {
-    mMain.top = 250;
-    mMain.step = 52;
+    mMain.top = 215;
+    mMain.step = 46;
+    mMain.boxH = 38;
     mMain.items = {
         {"GAME", nullptr, [](int d) { if (d > 0) toast("GAMEPLAY BELUM ADA: BUTUH LEVEL INTERPRETER"); }},
         {"TOUCH TEST", nullptr, [](int d) { if (d > 0) touchEnter(); }},
@@ -650,16 +652,23 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    std::vector<std::string> cand;
 #ifdef __ANDROID__
     const char* ext = SDL_AndroidGetExternalStoragePath();
-    gRoot = std::string(ext ? ext : "/sdcard") + "/Platypus/";
+    std::string appDir = std::string(ext ? ext : "/sdcard") + "/Platypus/";
+    cand = {"/storage/emulated/0/Platypus/", appDir, "/storage/emulated/0/Download/Platypus/"};
+    gRoot = appDir;  // default (dibuat otomatis agar muncul di File Manager)
     (void)argc; (void)argv;
 #else
     gRoot = argc > 1 ? argv[1] : "./Platypus";
     if (gRoot.back() != '/') gRoot += '/';
+    cand = {gRoot};
 #endif
     mkdir(gRoot.c_str(), 0775);
-    gGameOk = isDir(gRoot + "gfx") && isDir(gRoot + "sound");
+    gTried = cand;
+    gGameOk = false;
+    for (const std::string& c : cand)
+        if (isDir(c + "gfx")) { gRoot = c; gGameOk = true; break; }
 
     char* pp = SDL_GetPrefPath("platypus", "port");
     gPref = pp ? pp : "";
@@ -748,8 +757,10 @@ int main(int argc, char** argv) {
                 }
                 mMain.draw();
                 if (!gGameOk) {
-                    textC(VH - 56, "FILE GAME TIDAK DITEMUKAN. SALIN ISI FOLDER GAME KE:", 1, 255, 100, 100);
-                    textC(VH - 40, gRoot, 1, 255, 220, 120);
+                    textC(492, "FILE GAME TIDAK DITEMUKAN. SALIN ISI FOLDER GAME KE SALAH SATU:", 1, 255, 100, 100);
+                    for (size_t i = 0; i < gTried.size(); i++)
+                        textC(508 + (int)i * 14, std::to_string(i + 1) + ". " + gTried[i], 1, 255, 220, 120);
+                    textC(558, "LOKASI 1 DAN 3 BUTUH IZIN STORAGE: PENGATURAN > APLIKASI > PLATYPUS > IZIN", 1, 160, 170, 190);
                 } else {
                     textC(VH - 24, gRoot, 1, 120, 140, 170);
                 }

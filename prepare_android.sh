@@ -44,6 +44,7 @@ sed -i -E "s/abiFilters .*/abiFilters 'armeabi-v7a', 'arm64-v8a'/" "$GRADLE"
 sed -i -E 's|<string name="app_name">.*</string>|<string name="app_name">Platypus</string>|' "$STRINGS"
 sed -i -E 's/android:screenOrientation="[A-Za-z]+"/android:screenOrientation="sensorLandscape"/' "$MANIFEST"
 sed -i 's/0x00020000/0x00030000/' "$MANIFEST"
+sed -i 's|<application|<uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />\n    <application android:requestLegacyExternalStorage="true"|' "$MANIFEST"
 
 echo "== Template =="
 grep -n "ndkBuild\|cmake\|Android.mk\|CMakeLists" "$GRADLE" || true
