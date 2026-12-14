@@ -26,6 +26,14 @@ cp "$ROOT/app_CMakeLists.txt" "$SRC/CMakeLists.txt"
 cp "$ROOT/app_Android.mk" "$SRC/Android.mk"
 curl -fsSL -o "$SRC/stb_vorbis.c" https://raw.githubusercontent.com/nothings/stb/master/stb_vorbis.c
 
+
+# Template SDL tidak menautkan libc++; kode kita memakai std::string dkk.
+APPMK="$BUILD/app/jni/Application.mk"
+touch "$APPMK"
+printf '\nAPP_STL := c++_static\n' >> "$APPMK"
+echo "== Application.mk =="
+cat "$APPMK"
+
 GRADLE="$BUILD/app/build.gradle"
 MANIFEST="$BUILD/app/src/main/AndroidManifest.xml"
 STRINGS="$BUILD/app/src/main/res/values/strings.xml"
