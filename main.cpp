@@ -16,13 +16,15 @@
 
 #include "audio.h"
 #include "font.h"
+#include "levels.h"
+#include "loader.h"
 #include "settings.h"
 
 // Resolusi virtual game. ASUMSI 800x600 (dari data level); ubah di sini jika terbukti lain.
 static const int VW = 800, VH = 600;
 
 // ---------------------------------------------------------------- global
-enum State { S_MAIN, S_SETTINGS, S_VIEWER, S_SOUND, S_TOUCH };
+enum State { S_MAIN, S_SETTINGS, S_VIEWER, S_SOUND, S_TOUCH, S_LEVELS };
 static State gState = S_MAIN;
 
 static SDL_Window* gWin = nullptr;
@@ -31,6 +33,8 @@ static SDL_Texture* gFrame = nullptr;
 static Settings cfg;
 static Audio audio;
 static Font font;
+static Program gProg;
+static std::string gProgErr;
 static std::string gRoot, gPref, gSettingsPath;
 static bool gGameOk = false, gQuit = false;
 static std::vector<std::string> gTried;
@@ -463,6 +467,62 @@ static void viewerDraw() {
     drawBar(labels, 5);
 }
 
+// level viewer (hasil bongkar skrip level dari platypus.exe)
+static std::vector<Level> gLevels;
+static int lvIdx = 0, lvScroll = 0;
+static const int LV_ROWS = 15;
+static void levelsEnter() {
+    if (!loadLevels(gRoot + "Data/level data.dat", gLevels)) {
+        toast("DATA/LEVEL DATA.DAT TIDAK DITEMUKAN");
+        return;
+    }
+    lvIdx = 0;
+    lvScroll = 0;
+    setState(S_LEVELS);
+}
+static void levelsClamp() {
+    int n = (int)gLevels[lvIdx].ev.size();
+    lvScroll = std::max(0, std::min(lvScroll, std::max(0, n - LV_ROWS)));
+}
+static void levelsUpdate(const Input& in) {
+    int hit = barHit(in, 5);
+    int n = (int)gLevels.size();
+    if (in.left || hit == 0) { lvIdx = (lvIdx + n - 1) % n; lvScroll = 0; }
+    if (in.right || hit == 3) { lvIdx = (lvIdx + 1) % n; lvScroll = 0; }
+    if (in.up) lvScroll -= 1;
+    if (in.down) lvScroll += 1;
+    if (hit == 1) lvScroll -= LV_ROWS;
+    if (hit == 2) lvScroll += LV_ROWS;
+    levelsClamp();
+    if (hit == 4 || in.back) setState(S_MAIN);
+}
+static void levelsDraw() {
+    rectFill(0, 0, VW, VH, 16, 22, 40);
+    textC(10, "LEVEL VIEWER", 3);
+    const Level& L = gLevels[lvIdx];
+    char buf[160];
+    snprintf(buf, sizeof buf, "LEVEL %d/%d  EVENT %d  %d FRAME  %s", lvIdx + 1, (int)gLevels.size(), (int)L.ev.size(),
+             L.totalFrames, L.endKind ? "AKHIR AREA" : "BIASA");
+    textC(48, buf, 2, 255, 255, 120);
+    if (L.exact) textC(72, "PARSE OK (PAS SAMPAI PENANDA)", 2, 120, 255, 120);
+    else textC(72, "PARSE TIDAK PAS", 2, 255, 100, 100);
+    for (int r = 0; r < LV_ROWS; r++) {
+        int i = lvScroll + r;
+        if (i >= (int)L.ev.size()) break;
+        const LevelEvent& e = L.ev[i];
+        const OpInfo* oi = findOp(e.op);
+        std::string a;
+        for (int k = 0; k < e.nargs; k++) a += (k ? " " : "") + std::to_string(e.args[k]);
+        snprintf(buf, sizeof buf, "%6d OP%-3d %-9s %s", e.t, e.op, oi ? oi->label : "?", a.c_str());
+        std::string line = buf;
+        if (line.size() > 64) line.resize(64);
+        if (r % 2 == 0) rectFill(20, 100 + r * 22, VW - 40, 22, 255, 255, 255, 14);
+        text(24, 104 + r * 22, line, 2);
+    }
+    const char* labels[] = {"<", "UP", "DOWN", ">", "BACK"};
+    drawBar(labels, 5);
+}
+
 // tes suara
 static std::vector<std::string> sFiles;
 static int sIdx = 0;
@@ -600,14 +660,20 @@ static void stepInt(int& v, int d, int step, int lo, int hi) {
 static void applySettings() { audio.setVolumes(cfg.musicVol, cfg.sfxVol); }
 
 static void buildMenus() {
-    mMain.top = 215;
-    mMain.step = 46;
-    mMain.boxH = 38;
+    mMain.top = 205;
+    mMain.step = 40;
+    mMain.boxH = 34;
     mMain.items = {
-        {"GAME", nullptr, [](int d) { if (d > 0) toast("GAMEPLAY BELUM ADA: BUTUH LEVEL INTERPRETER"); }},
+        {"GAME", nullptr, [](int d) {
+            if (d > 0) {
+                if (gProg.blob.empty()) toast(gProgErr.empty() ? "EXE BELUM DIMUAT" : gProgErr);
+                else toast("EXE OK (" + std::to_string(gProg.defs.size()) + " SIMBOL): BUTUH INTERPRETER");
+            }
+        }},
         {"TOUCH TEST", nullptr, [](int d) { if (d > 0) touchEnter(); }},
         {"ASSET VIEWER", nullptr, [](int d) { if (d > 0) viewerEnter(); }},
         {"SOUND TEST", nullptr, [](int d) { if (d > 0) soundEnter(); }},
+        {"LEVEL VIEWER", nullptr, [](int d) { if (d > 0) levelsEnter(); }},
         {"SETTINGS", nullptr, [](int d) { if (d > 0) setState(S_SETTINGS); }},
         {"EXIT", nullptr, [](int d) { if (d > 0) gQuit = true; }},
     };
@@ -687,7 +753,20 @@ int main(int argc, char** argv) {
     applySettings();
     makeFrame();
     buildMenus();
-    if (gGameOk) loadTex(gTitle, gRoot + "gfx/platypus title.bmp");
+    if (gGameOk) {
+        loadTex(gTitle, gRoot + "gfx/platypus title.bmp");
+        FILE* f = fopen((gRoot + "platypus.exe").c_str(), "rb");
+        if (f) {
+            fseek(f, 0, SEEK_END);
+            std::vector<uint8_t> exe((size_t)ftell(f));
+            fseek(f, 0, SEEK_SET);
+            if (!exe.empty() && fread(exe.data(), 1, exe.size(), f) == exe.size())
+                loadProgram(exe, gProg, gProgErr);
+            fclose(f);
+        } else {
+            gProgErr = "PLATYPUS.EXE TIDAK DITEMUKAN";
+        }
+    }
 
     Uint32 last = SDL_GetTicks(), fpsT = last;
     int fpsN = 0, fpsShow = 0;
@@ -740,6 +819,7 @@ int main(int argc, char** argv) {
             case S_VIEWER: viewerUpdate(in); break;
             case S_SOUND: soundUpdate(in); break;
             case S_TOUCH: touchUpdate(in, dt); break;
+            case S_LEVELS: levelsUpdate(in); break;
         }
 
         // ---- render ke frame virtual
@@ -750,7 +830,7 @@ int main(int argc, char** argv) {
             case S_MAIN:
                 rectFill(0, 0, VW, VH, 14, 20, 44);
                 if (gTitle.t) {
-                    SDL_Rect d = {(VW - gTitle.w) / 2, 40, gTitle.w, gTitle.h};
+                    SDL_Rect d = {(VW - gTitle.w) / 2, 24, gTitle.w, gTitle.h};
                     SDL_RenderCopy(gRen, gTitle.t, nullptr, &d);
                 } else {
                     textC(80, "PLATYPUS", 8);
@@ -773,6 +853,7 @@ int main(int argc, char** argv) {
             case S_VIEWER: viewerDraw(); break;
             case S_SOUND: soundDraw(); break;
             case S_TOUCH: touchDrawWorld(); break;
+            case S_LEVELS: levelsDraw(); break;
         }
         if (SDL_GetTicks() < gToastUntil) {
             int w = font.width(gToast, 2) + 24;
