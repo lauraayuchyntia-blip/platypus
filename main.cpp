@@ -1,0 +1,803 @@
+// Platypus Android - tahap 1 (kerangka engine).
+// Membaca file game ASLI milik pengguna dari folder di penyimpanan HP.
+// Belum ada gameplay: tahap ini memverifikasi loader aset, audio, kontrol, dan settings.
+
+#include <SDL.h>
+#include <dirent.h>
+#include <sys/stat.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <functional>
+#include <map>
+#include <string>
+#include <vector>
+
+#include "audio.h"
+#include "font.h"
+#include "settings.h"
+
+// Resolusi virtual game. ASUMSI 800x600 (dari data level); ubah di sini jika terbukti lain.
+static const int VW = 800, VH = 600;
+
+// ---------------------------------------------------------------- global
+enum State { S_MAIN, S_SETTINGS, S_VIEWER, S_SOUND, S_TOUCH };
+static State gState = S_MAIN;
+
+static SDL_Window* gWin = nullptr;
+static SDL_Renderer* gRen = nullptr;
+static SDL_Texture* gFrame = nullptr;
+static Settings cfg;
+static Audio audio;
+static Font font;
+static std::string gRoot, gPref, gSettingsPath;
+static bool gGameOk = false, gQuit = false;
+static int gOW = VW, gOH = VH;
+static SDL_Rect gDst = {0, 0, VW, VH};
+static std::string gToast;
+static Uint32 gToastUntil = 0;
+
+struct Input {
+    bool up = false, down = false, left = false, right = false, ok = false, back = false, pause = false;
+    bool tap = false;
+    float tapX = 0, tapY = 0;
+    float ax = 0, ay = 0, dx = 0, dy = 0;
+    bool fire = false;
+};
+static Input gPend;  // akumulasi event selama polling
+
+// ---------------------------------------------------------------- util
+static std::string lower(std::string s) {
+    for (auto& c : s) c = (char)tolower((unsigned char)c);
+    return s;
+}
+static bool endsWith(const std::string& s, const std::string& e) {
+    return s.size() >= e.size() && s.compare(s.size() - e.size(), e.size(), e) == 0;
+}
+static bool isDir(const std::string& p) {
+    struct stat st;
+    return stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+static std::vector<std::string> listFiles(const std::string& dir, const std::string& ext) {
+    std::vector<std::string> out;
+    DIR* d = opendir(dir.c_str());
+    if (!d) return out;
+    while (dirent* e = readdir(d)) {
+        std::string n = e->d_name;
+        if (endsWith(lower(n), ext)) out.push_back(n);
+    }
+    closedir(d);
+    std::sort(out.begin(), out.end(), [](const std::string& a, const std::string& b) { return lower(a) < lower(b); });
+    return out;
+}
+static void toast(const std::string& s) {
+    gToast = s;
+    gToastUntil = SDL_GetTicks() + 3500;
+}
+
+// ---------------------------------------------------------------- tekstur game
+// mode: 0 = color key (warna sudut kiri atas), 1 = additive (latar hitam), 2 = opaque
+struct Tex {
+    SDL_Texture* t = nullptr;
+    int w = 0, h = 0, mode = 2;
+    void release() {
+        if (t) SDL_DestroyTexture(t);
+        t = nullptr;
+        w = h = 0;
+    }
+};
+
+static bool loadTex(Tex& out, const std::string& path, int force = -1) {
+    out.release();
+    SDL_Surface* raw = SDL_LoadBMP(path.c_str());
+    if (!raw) {
+        SDL_Log("BMP gagal: %s (%s)", path.c_str(), SDL_GetError());
+        return false;
+    }
+    SDL_Surface* s = SDL_ConvertSurfaceFormat(raw, SDL_PIXELFORMAT_RGBA32, 0);
+    SDL_FreeSurface(raw);
+    if (!s) return false;
+    Uint8* base = (Uint8*)s->pixels;
+    Uint8 kr = base[0], kg = base[1], kb = base[2];
+    bool white = kr >= 240 && kg >= 240 && kb >= 240;
+    bool black = kr <= 8 && kg <= 8 && kb <= 8;
+    int mode = force >= 0 ? force : (white ? 0 : (black ? 1 : 2));
+    if (mode == 0) {
+        for (int y = 0; y < s->h; y++) {
+            Uint8* p = base + (size_t)y * s->pitch;
+            for (int x = 0; x < s->w; x++, p += 4)
+                if (p[0] == kr && p[1] == kg && p[2] == kb) p[3] = 0;
+        }
+    }
+    out.t = SDL_CreateTextureFromSurface(gRen, s);
+    out.w = s->w;
+    out.h = s->h;
+    out.mode = mode;
+    SDL_FreeSurface(s);
+    if (!out.t) return false;
+    SDL_SetTextureBlendMode(out.t, mode == 0 ? SDL_BLENDMODE_BLEND : (mode == 1 ? SDL_BLENDMODE_ADD : SDL_BLENDMODE_NONE));
+    return true;
+}
+
+// ---------------------------------------------------------------- gambar dasar
+static void rectFill(int x, int y, int w, int h, Uint8 r, Uint8 g, Uint8 b, Uint8 a = 255) {
+    SDL_SetRenderDrawBlendMode(gRen, SDL_BLENDMODE_BLEND);
+    SDL_SetRenderDrawColor(gRen, r, g, b, a);
+    SDL_Rect q = {x, y, w, h};
+    SDL_RenderFillRect(gRen, &q);
+}
+static void text(int x, int y, const std::string& s, int sc, Uint8 r = 255, Uint8 g = 255, Uint8 b = 255) {
+    font.draw(gRen, x, y, s, sc, r, g, b, 255);
+}
+static void textC(int y, const std::string& s, int sc, Uint8 r = 255, Uint8 g = 255, Uint8 b = 255) {
+    text((VW - font.width(s, sc)) / 2, y, s, sc, r, g, b);
+}
+static void fillCircle(int cx, int cy, int rad, Uint8 R, Uint8 G, Uint8 B, Uint8 A) {
+    SDL_SetRenderDrawBlendMode(gRen, SDL_BLENDMODE_BLEND);
+    SDL_SetRenderDrawColor(gRen, R, G, B, A);
+    for (int dy = -rad; dy <= rad; dy++) {
+        int dx = (int)sqrtf((float)(rad * rad - dy * dy));
+        SDL_RenderDrawLine(gRen, cx - dx, cy + dy, cx + dx, cy + dy);
+    }
+}
+
+// ---------------------------------------------------------------- layar & koordinat
+static void updateDst() {
+    SDL_GetRendererOutputSize(gRen, &gOW, &gOH);
+    if (cfg.scaleMode == 2) {
+        gDst = {0, 0, gOW, gOH};
+        return;
+    }
+    float s = std::min(gOW / (float)VW, gOH / (float)VH);
+    if (cfg.scaleMode == 1 && s >= 1.0f) s = floorf(s);
+    gDst.w = (int)(VW * s);
+    gDst.h = (int)(VH * s);
+    gDst.x = (gOW - gDst.w) / 2;
+    gDst.y = (gOH - gDst.h) / 2;
+}
+static void toVirtual(float px, float py, float& vx, float& vy) {
+    vx = (px - gDst.x) * VW / (float)gDst.w;
+    vy = (py - gDst.y) * VH / (float)gDst.h;
+}
+static void makeFrame() {
+    if (gFrame) SDL_DestroyTexture(gFrame);
+    SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, cfg.smooth ? "1" : "0");
+    gFrame = SDL_CreateTexture(gRen, SDL_PIXELFORMAT_RGBA8888, SDL_TEXTUREACCESS_TARGET, VW, VH);
+    SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "0");
+}
+
+// ---------------------------------------------------------------- kontrol sentuh
+struct TouchLayout {
+    int fcx, fcy, fr;  // tombol tembak
+    int jcx, jcy, jr;  // joystick default
+    SDL_Rect pause;
+};
+static TouchLayout tl;
+static void calcTouchLayout() {
+    float m = (float)std::min(gOW, gOH) * cfg.touchSize / 100.0f;
+    tl.fr = (int)(m * 0.13f);
+    tl.fcx = gOW - (int)(tl.fr * 1.9f);
+    tl.fcy = gOH - (int)(tl.fr * 1.9f);
+    tl.jr = (int)(m * 0.18f);
+    tl.jcx = (int)(tl.jr * 1.5f);
+    tl.jcy = gOH - (int)(tl.jr * 1.5f);
+    int ps = (int)(m * 0.10f);
+    tl.pause = {gOW - ps - (int)(ps * 0.3f), (int)(ps * 0.3f), ps, ps};
+}
+
+struct Finger {
+    SDL_FingerID id;
+    int role;  // 1 = joystick, 2 = tembak, 3 = drag
+    float ox, oy, x, y;
+};
+static std::vector<Finger> gFingers;
+static float gDragX = 0, gDragY = 0;
+
+static bool inRect(const SDL_Rect& r, float x, float y) {
+    return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+}
+
+static void fingerDown(const SDL_TouchFingerEvent& e) {
+    float x = e.x * gOW, y = e.y * gOH;
+    calcTouchLayout();
+    if (gState != S_TOUCH) {
+        float vx, vy;
+        toVirtual(x, y, vx, vy);
+        gPend.tap = true;
+        gPend.tapX = vx;
+        gPend.tapY = vy;
+        return;
+    }
+    if (inRect(tl.pause, x, y)) {
+        gPend.pause = true;
+        return;
+    }
+    Finger f{e.fingerId, 0, x, y, x, y};
+    float dx = x - tl.fcx, dy = y - tl.fcy;
+    if (dx * dx + dy * dy <= tl.fr * tl.fr * 2.0f) f.role = 2;
+    else if (cfg.ctrlStyle == 1) { if (x < gOW * 0.5f) f.role = 1; }
+    else f.role = 3;
+    if (f.role) gFingers.push_back(f);
+}
+static void fingerMove(const SDL_TouchFingerEvent& e) {
+    float x = e.x * gOW, y = e.y * gOH;
+    for (auto& f : gFingers) {
+        if (f.id != e.fingerId) continue;
+        if (f.role == 3) {
+            float k = VW / (float)gDst.w * cfg.dragSens / 100.0f;
+            gDragX += (x - f.x) * k;
+            gDragY += (y - f.y) * k;
+        }
+        f.x = x;
+        f.y = y;
+    }
+}
+static void fingerUp(const SDL_TouchFingerEvent& e) {
+    for (size_t i = 0; i < gFingers.size(); i++)
+        if (gFingers[i].id == e.fingerId) {
+            gFingers.erase(gFingers.begin() + (long)i);
+            break;
+        }
+}
+
+static std::vector<SDL_GameController*> gPads;
+
+static void gather(Input& in) {
+    const Uint8* ks = SDL_GetKeyboardState(nullptr);
+    float ax = 0, ay = 0;
+    bool fire = false;
+    if (ks[SDL_SCANCODE_LEFT] || ks[SDL_SCANCODE_A]) ax -= 1;
+    if (ks[SDL_SCANCODE_RIGHT] || ks[SDL_SCANCODE_D]) ax += 1;
+    if (ks[SDL_SCANCODE_UP] || ks[SDL_SCANCODE_W]) ay -= 1;
+    if (ks[SDL_SCANCODE_DOWN] || ks[SDL_SCANCODE_S]) ay += 1;
+    if (ks[SDL_SCANCODE_SPACE] || ks[SDL_SCANCODE_LCTRL] || ks[SDL_SCANCODE_RCTRL]) fire = true;
+    for (SDL_GameController* p : gPads) {
+        float lx = SDL_GameControllerGetAxis(p, SDL_CONTROLLER_AXIS_LEFTX) / 32767.0f;
+        float ly = SDL_GameControllerGetAxis(p, SDL_CONTROLLER_AXIS_LEFTY) / 32767.0f;
+        if (fabsf(lx) > 0.25f) ax += lx;
+        if (fabsf(ly) > 0.25f) ay += ly;
+        if (SDL_GameControllerGetButton(p, SDL_CONTROLLER_BUTTON_DPAD_LEFT)) ax -= 1;
+        if (SDL_GameControllerGetButton(p, SDL_CONTROLLER_BUTTON_DPAD_RIGHT)) ax += 1;
+        if (SDL_GameControllerGetButton(p, SDL_CONTROLLER_BUTTON_DPAD_UP)) ay -= 1;
+        if (SDL_GameControllerGetButton(p, SDL_CONTROLLER_BUTTON_DPAD_DOWN)) ay += 1;
+        if (SDL_GameControllerGetButton(p, SDL_CONTROLLER_BUTTON_A) || SDL_GameControllerGetButton(p, SDL_CONTROLLER_BUTTON_X) ||
+            SDL_GameControllerGetButton(p, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER) ||
+            SDL_GameControllerGetButton(p, SDL_CONTROLLER_BUTTON_LEFTSHOULDER) ||
+            SDL_GameControllerGetAxis(p, SDL_CONTROLLER_AXIS_TRIGGERRIGHT) > 8000)
+            fire = true;
+    }
+    for (const Finger& f : gFingers) {
+        if (f.role == 2) fire = true;
+        if (f.role == 1) {
+            float jx = (f.x - f.ox) / (float)tl.jr, jy = (f.y - f.oy) / (float)tl.jr;
+            float m = sqrtf(jx * jx + jy * jy);
+            if (m > 1.0f) { jx /= m; jy /= m; }
+            if (m > 0.12f) { ax += jx; ay += jy; }
+        }
+    }
+    ax = std::max(-1.0f, std::min(1.0f, ax));
+    ay = std::max(-1.0f, std::min(1.0f, ay));
+    if (cfg.autoFire) fire = true;
+    in.ax = ax;
+    in.ay = ay;
+    in.fire = fire;
+    in.dx = gDragX;
+    in.dy = gDragY;
+    gDragX = gDragY = 0;
+}
+
+static void onKey(SDL_Keycode k) {
+    switch (k) {
+        case SDLK_UP: case SDLK_w: gPend.up = true; break;
+        case SDLK_DOWN: case SDLK_s: gPend.down = true; break;
+        case SDLK_LEFT: case SDLK_a: gPend.left = true; break;
+        case SDLK_RIGHT: case SDLK_d: gPend.right = true; break;
+        case SDLK_RETURN: case SDLK_KP_ENTER: gPend.ok = true; break;
+        case SDLK_ESCAPE: case SDLK_AC_BACK: gPend.back = true; break;
+        case SDLK_p: gPend.pause = true; break;
+        default: break;
+    }
+}
+static void onPad(Uint8 b) {
+    switch (b) {
+        case SDL_CONTROLLER_BUTTON_DPAD_UP: gPend.up = true; break;
+        case SDL_CONTROLLER_BUTTON_DPAD_DOWN: gPend.down = true; break;
+        case SDL_CONTROLLER_BUTTON_DPAD_LEFT: gPend.left = true; break;
+        case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: gPend.right = true; break;
+        case SDL_CONTROLLER_BUTTON_A: gPend.ok = true; break;
+        case SDL_CONTROLLER_BUTTON_B: gPend.back = true; break;
+        case SDL_CONTROLLER_BUTTON_START: gPend.pause = true; break;
+        default: break;
+    }
+}
+
+// ---------------------------------------------------------------- menu
+struct MenuItem {
+    std::string label;
+    std::function<std::string()> val;
+    std::function<void(int)> act;
+};
+struct Menu {
+    std::string title;
+    std::vector<MenuItem> items;
+    int sel = 0, top = 100, step = 50, boxH = 42, boxW = 560, scale = 3;
+
+    SDL_Rect rect(int i) const { return {(VW - boxW) / 2, top + i * step, boxW, boxH}; }
+
+    void draw() const {
+        for (size_t i = 0; i < items.size(); i++) {
+            SDL_Rect r = rect((int)i);
+            bool s = (int)i == sel;
+            rectFill(r.x, r.y, r.w, r.h, s ? 40 : 20, s ? 80 : 24, s ? 160 : 36, 215);
+            int ty = r.y + (r.h - 7 * scale) / 2;
+            text(r.x + 14, ty, items[i].label, scale, 255, 255, 255);
+            if (items[i].val) {
+                std::string v = items[i].val();
+                text(r.x + r.w - 14 - font.width(v, scale), ty, v, scale, 255, 220, 90);
+            }
+        }
+    }
+    void update(const Input& in) {
+        int n = (int)items.size();
+        if (n == 0) return;
+        if (in.up) sel = (sel + n - 1) % n;
+        if (in.down) sel = (sel + 1) % n;
+        if (in.left) items[sel].act(-1);
+        if (in.right || in.ok) items[sel].act(+1);
+        if (in.tap) {
+            for (int i = 0; i < n; i++) {
+                SDL_Rect r = rect(i);
+                if (in.tapX >= r.x && in.tapX < r.x + r.w && in.tapY >= r.y && in.tapY < r.y + r.h) {
+                    sel = i;
+                    items[i].act(+1);
+                    break;
+                }
+            }
+        }
+    }
+};
+
+// ---------------------------------------------------------------- bar tombol
+static const int BAR_Y = VH - 60, BAR_H = 48, BAR_W = 140, BAR_GAP = 10;
+static SDL_Rect barRect(int i, int n) {
+    int total = n * BAR_W + (n - 1) * BAR_GAP;
+    return {(VW - total) / 2 + i * (BAR_W + BAR_GAP), BAR_Y, BAR_W, BAR_H};
+}
+static void drawBar(const char* const* labels, int n) {
+    for (int i = 0; i < n; i++) {
+        SDL_Rect r = barRect(i, n);
+        rectFill(r.x, r.y, r.w, r.h, 30, 60, 120, 230);
+        std::string l = labels[i];
+        text(r.x + (r.w - font.width(l, 2)) / 2, r.y + (r.h - 14) / 2, l, 2);
+    }
+}
+static int barHit(const Input& in, int n) {
+    if (!in.tap) return -1;
+    for (int i = 0; i < n; i++) {
+        SDL_Rect r = barRect(i, n);
+        if (in.tapX >= r.x && in.tapX < r.x + r.w && in.tapY >= r.y && in.tapY < r.y + r.h) return i;
+    }
+    return -1;
+}
+
+// ---------------------------------------------------------------- state: aset
+static std::map<std::string, Pcm> gSfx;
+static Pcm gMusic;
+
+static const Pcm* getSfx(const std::string& rel) {
+    auto it = gSfx.find(rel);
+    if (it == gSfx.end()) {
+        Pcm p;
+        audio.load(gRoot + rel, p);  // jika gagal, tersimpan kosong -> nullptr
+        it = gSfx.emplace(rel, std::move(p)).first;
+    }
+    return it->second.s.empty() ? nullptr : &it->second;
+}
+
+static Menu mMain, mSet;
+static Tex gTitle, gShips;
+
+static void setState(State s) {
+    gState = s;
+    gFingers.clear();
+    gDragX = gDragY = 0;
+}
+
+// viewer
+static std::vector<std::string> vFiles;
+static int vIdx = 0, vForce = -1, vBg = 0;
+static Tex vTex;
+static void viewerLoad() {
+    vTex.release();
+    if (!vFiles.empty()) loadTex(vTex, gRoot + vFiles[vIdx], vForce);
+}
+static void viewerEnter() {
+    vFiles.clear();
+    for (auto& f : listFiles(gRoot + "gfx", ".bmp")) vFiles.push_back("gfx/" + f);
+    for (auto& f : listFiles(gRoot + "font", ".bmp")) vFiles.push_back("font/" + f);
+    vIdx = 0;
+    viewerLoad();
+    setState(S_VIEWER);
+}
+static void viewerStep(int d) {
+    if (vFiles.empty()) return;
+    int n = (int)vFiles.size();
+    vIdx = ((vIdx + d) % n + n) % n;
+    viewerLoad();
+}
+static void viewerUpdate(const Input& in) {
+    const char* labels[] = {"<", "BG", "MODE", ">", "BACK"};
+    int hit = barHit(in, 5);
+    if (in.left || hit == 0) viewerStep(-1);
+    if (in.right || hit == 3) viewerStep(+1);
+    if (in.up) viewerStep(+10);
+    if (in.down) viewerStep(-10);
+    if (hit == 1) vBg = (vBg + 1) % 3;
+    if (hit == 2 || in.ok) {
+        vForce = vForce == 2 ? -1 : vForce + 1;
+        viewerLoad();
+    }
+    if (hit == 4 || in.back) setState(S_MAIN);
+    (void)labels;
+}
+static void viewerDraw() {
+    static const Uint8 bg[3][3] = {{60, 60, 60}, {0, 0, 0}, {255, 0, 255}};
+    rectFill(0, 0, VW, VH, bg[vBg][0], bg[vBg][1], bg[vBg][2]);
+    if (vFiles.empty()) {
+        textC(260, "TIDAK ADA FILE GFX", 3, 255, 100, 100);
+    } else if (vTex.t) {
+        float s = std::min(760.0f / vTex.w, 400.0f / vTex.h);
+        if (s > 1.0f) s = floorf(s);
+        int w = (int)(vTex.w * s), h = (int)(vTex.h * s);
+        SDL_Rect d = {(VW - w) / 2, 50 + (400 - h) / 2, w, h};
+        SDL_RenderCopy(gRen, vTex.t, nullptr, &d);
+        static const char* modes[] = {"KEY", "ADD", "OPAQUE"};
+        char buf[128];
+        snprintf(buf, sizeof buf, "%d/%d  %dx%d  %s", vIdx + 1, (int)vFiles.size(), vTex.w, vTex.h, modes[vTex.mode]);
+        textC(480, buf, 2);
+    }
+    if (!vFiles.empty()) textC(14, vFiles[vIdx], 2, 255, 255, 120);
+    const char* labels[] = {"<", "BG", "MODE", ">", "BACK"};
+    drawBar(labels, 5);
+}
+
+// tes suara
+static std::vector<std::string> sFiles;
+static int sIdx = 0;
+static void soundEnter() {
+    sFiles.clear();
+    for (auto& f : listFiles(gRoot + "music", ".ogg")) sFiles.push_back("music/" + f);
+    for (auto& f : listFiles(gRoot + "sound", ".ogg")) sFiles.push_back("sound/" + f);
+    sIdx = 0;
+    setState(S_SOUND);
+}
+static void soundPlay() {
+    if (sFiles.empty()) return;
+    const std::string& f = sFiles[sIdx];
+    if (f.rfind("music/", 0) == 0) {
+        audio.stopMusic();
+        if (audio.load(gRoot + f, gMusic)) audio.playMusic(&gMusic, true);
+        else toast("GAGAL DECODE OGG");
+    } else {
+        const Pcm* p = getSfx(f);
+        if (p) audio.playSfx(p); else toast("GAGAL DECODE OGG");
+    }
+}
+static void soundUpdate(const Input& in) {
+    int hit = barHit(in, 5);
+    int n = (int)sFiles.size();
+    if (n && (in.left || hit == 0)) sIdx = (sIdx + n - 1) % n;
+    if (n && (in.right || hit == 3)) sIdx = (sIdx + 1) % n;
+    if (in.ok || hit == 1) soundPlay();
+    if (hit == 2) audio.stopAll();
+    if (hit == 4 || in.back) {
+        audio.stopAll();
+        setState(S_MAIN);
+    }
+}
+static void soundDraw() {
+    rectFill(0, 0, VW, VH, 20, 20, 30);
+    textC(30, "SOUND TEST", 4);
+    if (sFiles.empty()) {
+        textC(260, "TIDAK ADA FILE OGG", 3, 255, 100, 100);
+    } else {
+        char buf[64];
+        snprintf(buf, sizeof buf, "%d/%d", sIdx + 1, (int)sFiles.size());
+        textC(200, buf, 3);
+        textC(260, sFiles[sIdx], 3, 255, 255, 120);
+    }
+    const char* labels[] = {"<", "PLAY", "STOP", ">", "BACK"};
+    drawBar(labels, 5);
+}
+
+// tes kontrol
+struct Bullet { float x, y; };
+static float px = VW / 2.0f, py = VH * 0.8f;
+static std::vector<Bullet> bullets;
+static int fireCd = 0, firedCount = 0;
+static void touchEnter() {
+    px = VW / 2.0f;
+    py = VH * 0.8f;
+    bullets.clear();
+    firedCount = 0;
+    if (!gShips.t) loadTex(gShips, gRoot + "gfx/ships.bmp");
+    setState(S_TOUCH);
+}
+static void touchUpdate(const Input& in, float dt) {
+    if (in.back || in.pause) {
+        setState(S_MAIN);
+        return;
+    }
+    px += in.ax * 360.0f * dt + in.dx;
+    py += in.ay * 360.0f * dt + in.dy;
+    px = std::max(20.0f, std::min((float)VW - 20.0f, px));
+    py = std::max(20.0f, std::min((float)VH - 20.0f, py));
+    if (fireCd > 0) fireCd--;
+    if (in.fire && fireCd == 0) {
+        bullets.push_back({px, py - 20});
+        fireCd = 7;
+        firedCount++;
+        const Pcm* p = getSfx("sound/laser small.ogg");
+        if (p) audio.playSfx(p);
+    }
+    for (auto& b : bullets) b.y -= 700.0f * dt;
+    bullets.erase(std::remove_if(bullets.begin(), bullets.end(), [](const Bullet& b) { return b.y < -20; }), bullets.end());
+}
+static void touchDrawWorld() {
+    rectFill(0, 0, VW, VH, 12, 18, 40);
+    for (const Bullet& b : bullets) rectFill((int)b.x - 2, (int)b.y - 8, 4, 16, 255, 230, 80);
+    if (gShips.t) {
+        // ASUMSI: ships.bmp (300x49) = 6 frame lebar 50. Belum diverifikasi.
+        SDL_Rect src = {0, 0, 50, gShips.h};
+        SDL_Rect dst = {(int)px - 25, (int)py - gShips.h / 2, 50, gShips.h};
+        SDL_RenderCopy(gRen, gShips.t, &src, &dst);
+    } else {
+        rectFill((int)px - 14, (int)py - 14, 28, 28, 120, 220, 120);
+    }
+    char buf[64];
+    snprintf(buf, sizeof buf, "TEMBAKAN: %d", firedCount);
+    text(10, 10, buf, 2);
+    text(10, VH - 24, "TEKAN BACK / II UNTUK KELUAR", 2, 160, 160, 160);
+}
+static void touchDrawOverlay() {
+    if (cfg.touchOpacity <= 0) return;
+    Uint8 a = (Uint8)(cfg.touchOpacity * 255 / 100);
+    fillCircle(tl.fcx, tl.fcy, tl.fr, 255, 80, 80, a);
+    SDL_Rect pr = tl.pause;
+    SDL_SetRenderDrawBlendMode(gRen, SDL_BLENDMODE_BLEND);
+    SDL_SetRenderDrawColor(gRen, 220, 220, 220, a);
+    SDL_RenderFillRect(gRen, &pr);
+    SDL_SetRenderDrawColor(gRen, 20, 20, 20, a);
+    SDL_Rect b1 = {pr.x + pr.w / 4, pr.y + pr.h / 5, pr.w / 6 + 1, pr.h * 3 / 5};
+    SDL_Rect b2 = {pr.x + pr.w * 5 / 9, pr.y + pr.h / 5, pr.w / 6 + 1, pr.h * 3 / 5};
+    SDL_RenderFillRect(gRen, &b1);
+    SDL_RenderFillRect(gRen, &b2);
+    if (cfg.ctrlStyle == 1) {
+        int cx = tl.jcx, cy = tl.jcy, kx = cx, ky = cy;
+        for (const Finger& f : gFingers)
+            if (f.role == 1) {
+                cx = (int)f.ox;
+                cy = (int)f.oy;
+                float dx = f.x - f.ox, dy = f.y - f.oy, m = sqrtf(dx * dx + dy * dy);
+                if (m > tl.jr) { dx = dx / m * tl.jr; dy = dy / m * tl.jr; }
+                kx = cx + (int)dx;
+                ky = cy + (int)dy;
+            }
+        fillCircle(cx, cy, tl.jr, 255, 255, 255, a / 3);
+        fillCircle(kx, ky, tl.jr / 2, 255, 255, 255, a);
+    }
+}
+
+// ---------------------------------------------------------------- menu builder
+static std::string onOff(int v) { return v ? "ON" : "OFF"; }
+static void stepInt(int& v, int d, int step, int lo, int hi) {
+    v += d * step;
+    if (v < lo) v = hi;
+    if (v > hi) v = lo;
+}
+static void applySettings() { audio.setVolumes(cfg.musicVol, cfg.sfxVol); }
+
+static void buildMenus() {
+    mMain.top = 250;
+    mMain.step = 52;
+    mMain.items = {
+        {"GAME", nullptr, [](int d) { if (d > 0) toast("GAMEPLAY BELUM ADA: BUTUH LEVEL INTERPRETER"); }},
+        {"TOUCH TEST", nullptr, [](int d) { if (d > 0) touchEnter(); }},
+        {"ASSET VIEWER", nullptr, [](int d) { if (d > 0) viewerEnter(); }},
+        {"SOUND TEST", nullptr, [](int d) { if (d > 0) soundEnter(); }},
+        {"SETTINGS", nullptr, [](int d) { if (d > 0) setState(S_SETTINGS); }},
+        {"EXIT", nullptr, [](int d) { if (d > 0) gQuit = true; }},
+    };
+
+    mSet.top = 62;
+    mSet.step = 40;
+    mSet.boxH = 34;
+    mSet.scale = 2;
+    mSet.items = {
+        {"SCALE", []() { static const char* n[] = {"FIT", "INTEGER", "STRETCH"}; return std::string(n[cfg.scaleMode]); },
+         [](int d) { stepInt(cfg.scaleMode, d, 1, 0, 2); }},
+        {"FILTER", []() { return std::string(cfg.smooth ? "SMOOTH" : "NEAREST"); },
+         [](int) { cfg.smooth = !cfg.smooth; makeFrame(); }},
+        {"MUSIC VOLUME", []() { return std::to_string(cfg.musicVol) + "%"; },
+         [](int d) { stepInt(cfg.musicVol, d, 10, 0, 100); applySettings(); }},
+        {"SFX VOLUME", []() { return std::to_string(cfg.sfxVol) + "%"; },
+         [](int d) { stepInt(cfg.sfxVol, d, 10, 0, 100); applySettings(); }},
+        {"TOUCH STYLE", []() { return std::string(cfg.ctrlStyle ? "JOYSTICK" : "DRAG"); },
+         [](int) { cfg.ctrlStyle = !cfg.ctrlStyle; }},
+        {"TOUCH OPACITY", []() { return std::to_string(cfg.touchOpacity) + "%"; },
+         [](int d) { stepInt(cfg.touchOpacity, d, 10, 0, 100); }},
+        {"TOUCH SIZE", []() { return std::to_string(cfg.touchSize) + "%"; },
+         [](int d) { stepInt(cfg.touchSize, d, 10, 60, 160); }},
+        {"DRAG SENSITIVITY", []() { return std::to_string(cfg.dragSens) + "%"; },
+         [](int d) { stepInt(cfg.dragSens, d, 10, 50, 200); }},
+        {"AUTO FIRE", []() { return onOff(cfg.autoFire); }, [](int) { cfg.autoFire = !cfg.autoFire; }},
+        {"SHOW FPS", []() { return onOff(cfg.showFps); }, [](int) { cfg.showFps = !cfg.showFps; }},
+        {"FPS CAP", []() { return std::to_string(cfg.fpsCap); }, [](int) { cfg.fpsCap = cfg.fpsCap == 60 ? 30 : 60; }},
+        {"BACK", nullptr, [](int d) { if (d > 0) { saveSettings(cfg, gSettingsPath); setState(S_MAIN); } }},
+    };
+}
+
+// ---------------------------------------------------------------- main
+int main(int argc, char** argv) {
+    SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
+    SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
+    SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
+    SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "0");
+
+    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER | SDL_INIT_TIMER) != 0) {
+        SDL_Log("SDL_Init gagal: %s", SDL_GetError());
+        return 1;
+    }
+
+#ifdef __ANDROID__
+    const char* ext = SDL_AndroidGetExternalStoragePath();
+    gRoot = std::string(ext ? ext : "/sdcard") + "/Platypus/";
+    (void)argc; (void)argv;
+#else
+    gRoot = argc > 1 ? argv[1] : "./Platypus";
+    if (gRoot.back() != '/') gRoot += '/';
+#endif
+    mkdir(gRoot.c_str(), 0775);
+    gGameOk = isDir(gRoot + "gfx") && isDir(gRoot + "sound");
+
+    char* pp = SDL_GetPrefPath("platypus", "port");
+    gPref = pp ? pp : "";
+    if (pp) SDL_free(pp);
+    gSettingsPath = gPref + "settings.ini";
+    loadSettings(cfg, gSettingsPath);
+
+    gWin = SDL_CreateWindow("Platypus", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, 1280, 720,
+                            SDL_WINDOW_SHOWN | SDL_WINDOW_FULLSCREEN);
+    if (!gWin) { SDL_Log("Window gagal: %s", SDL_GetError()); return 1; }
+    gRen = SDL_CreateRenderer(gWin, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC | SDL_RENDERER_TARGETTEXTURE);
+    if (!gRen) { SDL_Log("Renderer gagal: %s", SDL_GetError()); return 1; }
+
+    font.init(gRen);
+    audio.init();
+    applySettings();
+    makeFrame();
+    buildMenus();
+    if (gGameOk) loadTex(gTitle, gRoot + "gfx/platypus title.bmp");
+
+    Uint32 last = SDL_GetTicks(), fpsT = last;
+    int fpsN = 0, fpsShow = 0;
+
+    while (!gQuit) {
+        Uint32 t0 = SDL_GetTicks();
+        float dt = std::min(0.05f, (t0 - last) / 1000.0f);
+        last = t0;
+        updateDst();
+        calcTouchLayout();
+
+        gPend = Input();
+        SDL_Event e;
+        while (SDL_PollEvent(&e)) {
+            switch (e.type) {
+                case SDL_QUIT: gQuit = true; break;
+                case SDL_KEYDOWN: onKey(e.key.keysym.sym); break;
+                case SDL_CONTROLLERDEVICEADDED: {
+                    SDL_GameController* c = SDL_GameControllerOpen(e.cdevice.which);
+                    if (c) gPads.push_back(c);
+                    break;
+                }
+                case SDL_CONTROLLERDEVICEREMOVED: {
+                    SDL_GameController* c = SDL_GameControllerFromInstanceID(e.cdevice.which);
+                    if (c) {
+                        gPads.erase(std::remove(gPads.begin(), gPads.end(), c), gPads.end());
+                        SDL_GameControllerClose(c);
+                    }
+                    break;
+                }
+                case SDL_CONTROLLERBUTTONDOWN: onPad(e.cbutton.button); break;
+                case SDL_FINGERDOWN: fingerDown(e.tfinger); break;
+                case SDL_FINGERMOTION: fingerMove(e.tfinger); break;
+                case SDL_FINGERUP: fingerUp(e.tfinger); break;
+                default: break;
+            }
+        }
+        Input in = gPend;
+        gather(in);
+
+        switch (gState) {
+            case S_MAIN:
+                mMain.update(in);
+                if (in.back) gQuit = true;
+                break;
+            case S_SETTINGS:
+                mSet.update(in);
+                if (in.back) { saveSettings(cfg, gSettingsPath); setState(S_MAIN); }
+                break;
+            case S_VIEWER: viewerUpdate(in); break;
+            case S_SOUND: soundUpdate(in); break;
+            case S_TOUCH: touchUpdate(in, dt); break;
+        }
+
+        // ---- render ke frame virtual
+        SDL_SetRenderTarget(gRen, gFrame);
+        SDL_SetRenderDrawColor(gRen, 0, 0, 0, 255);
+        SDL_RenderClear(gRen);
+        switch (gState) {
+            case S_MAIN:
+                rectFill(0, 0, VW, VH, 14, 20, 44);
+                if (gTitle.t) {
+                    SDL_Rect d = {(VW - gTitle.w) / 2, 40, gTitle.w, gTitle.h};
+                    SDL_RenderCopy(gRen, gTitle.t, nullptr, &d);
+                } else {
+                    textC(80, "PLATYPUS", 8);
+                }
+                mMain.draw();
+                if (!gGameOk) {
+                    textC(VH - 56, "FILE GAME TIDAK DITEMUKAN. SALIN ISI FOLDER GAME KE:", 1, 255, 100, 100);
+                    textC(VH - 40, gRoot, 1, 255, 220, 120);
+                } else {
+                    textC(VH - 24, gRoot, 1, 120, 140, 170);
+                }
+                break;
+            case S_SETTINGS:
+                rectFill(0, 0, VW, VH, 14, 20, 44);
+                textC(16, "SETTINGS", 4);
+                mSet.draw();
+                break;
+            case S_VIEWER: viewerDraw(); break;
+            case S_SOUND: soundDraw(); break;
+            case S_TOUCH: touchDrawWorld(); break;
+        }
+        if (SDL_GetTicks() < gToastUntil) {
+            int w = font.width(gToast, 2) + 24;
+            rectFill((VW - w) / 2, 200, w, 40, 0, 0, 0, 220);
+            textC(214, gToast, 2, 255, 220, 120);
+        }
+
+        // ---- tampilkan ke layar
+        SDL_SetRenderTarget(gRen, nullptr);
+        SDL_SetRenderDrawColor(gRen, 0, 0, 0, 255);
+        SDL_RenderClear(gRen);
+        SDL_RenderCopy(gRen, gFrame, nullptr, &gDst);
+        if (gState == S_TOUCH) touchDrawOverlay();
+
+        fpsN++;
+        if (SDL_GetTicks() - fpsT >= 500) {
+            fpsShow = fpsN * 1000 / (int)(SDL_GetTicks() - fpsT);
+            fpsN = 0;
+            fpsT = SDL_GetTicks();
+        }
+        if (cfg.showFps) {
+            font.draw(gRen, 8, 8, "FPS " + std::to_string(fpsShow), 2, 120, 255, 120, 255);
+        }
+        SDL_RenderPresent(gRen);
+
+        if (cfg.fpsCap == 30) {
+            Uint32 used = SDL_GetTicks() - t0;
+            if (used < 33) SDL_Delay(33 - used);
+        }
+    }
+
+    saveSettings(cfg, gSettingsPath);
+    audio.shutdown();
+    for (SDL_GameController* c : gPads) SDL_GameControllerClose(c);
+    SDL_DestroyRenderer(gRen);
+    SDL_DestroyWindow(gWin);
+    SDL_Quit();
+    return 0;
+}
