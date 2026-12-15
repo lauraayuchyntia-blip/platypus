@@ -11,20 +11,21 @@
 #include <cstdio>
 #include <functional>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "audio.h"
+#include "bbplat.h"
 #include "font.h"
 #include "levels.h"
-#include "loader.h"
 #include "settings.h"
 
 // Resolusi virtual game. ASUMSI 800x600 (dari data level); ubah di sini jika terbukti lain.
 static const int VW = 800, VH = 600;
 
 // ---------------------------------------------------------------- global
-enum State { S_MAIN, S_SETTINGS, S_VIEWER, S_SOUND, S_TOUCH, S_LEVELS };
+enum State { S_MAIN, S_SETTINGS, S_VIEWER, S_SOUND, S_TOUCH, S_LEVELS, S_GAME };
 static State gState = S_MAIN;
 
 static SDL_Window* gWin = nullptr;
@@ -33,12 +34,11 @@ static SDL_Texture* gFrame = nullptr;
 static Settings cfg;
 static Audio audio;
 static Font font;
-static Program gProg;
-static std::string gProgErr;
 static std::string gRoot, gPref, gSettingsPath;
 static bool gGameOk = false, gQuit = false;
 static std::vector<std::string> gTried;
 static int gOW = VW, gOH = VH;
+static int gCurVW = VW, gCurVH = VH;  // ukuran virtual aktif (menu 800x600, game 640x480)
 static SDL_Rect gDst = {0, 0, VW, VH};
 static std::string gToast;
 static Uint32 gToastUntil = 0;
@@ -154,16 +154,16 @@ static void updateDst() {
         gDst = {0, 0, gOW, gOH};
         return;
     }
-    float s = std::min(gOW / (float)VW, gOH / (float)VH);
+    float s = std::min(gOW / (float)gCurVW, gOH / (float)gCurVH);
     if (cfg.scaleMode == 1 && s >= 1.0f) s = floorf(s);
-    gDst.w = (int)(VW * s);
-    gDst.h = (int)(VH * s);
+    gDst.w = (int)(gCurVW * s);
+    gDst.h = (int)(gCurVH * s);
     gDst.x = (gOW - gDst.w) / 2;
     gDst.y = (gOH - gDst.h) / 2;
 }
 static void toVirtual(float px, float py, float& vx, float& vy) {
-    vx = (px - gDst.x) * VW / (float)gDst.w;
-    vy = (py - gDst.y) * VH / (float)gDst.h;
+    vx = (px - gDst.x) * gCurVW / (float)gDst.w;
+    vy = (py - gDst.y) * gCurVH / (float)gDst.h;
 }
 static void makeFrame() {
     if (gFrame) SDL_DestroyTexture(gFrame);
@@ -195,6 +195,7 @@ struct Finger {
     SDL_FingerID id;
     int role;  // 1 = joystick, 2 = tembak, 3 = drag
     float ox, oy, x, y;
+    Uint32 t0;
 };
 static std::vector<Finger> gFingers;
 static float gDragX = 0, gDragY = 0;
@@ -206,7 +207,7 @@ static bool inRect(const SDL_Rect& r, float x, float y) {
 static void fingerDown(const SDL_TouchFingerEvent& e) {
     float x = e.x * gOW, y = e.y * gOH;
     calcTouchLayout();
-    if (gState != S_TOUCH) {
+    if (gState != S_TOUCH && gState != S_GAME) {
         float vx, vy;
         toVirtual(x, y, vx, vy);
         gPend.tap = true;
@@ -218,7 +219,7 @@ static void fingerDown(const SDL_TouchFingerEvent& e) {
         gPend.pause = true;
         return;
     }
-    Finger f{e.fingerId, 0, x, y, x, y};
+    Finger f{e.fingerId, 0, x, y, x, y, SDL_GetTicks()};
     float dx = x - tl.fcx, dy = y - tl.fcy;
     if (dx * dx + dy * dy <= tl.fr * tl.fr * 2.0f) f.role = 2;
     else if (cfg.ctrlStyle == 1) { if (x < gOW * 0.5f) f.role = 1; }
@@ -230,7 +231,7 @@ static void fingerMove(const SDL_TouchFingerEvent& e) {
     for (auto& f : gFingers) {
         if (f.id != e.fingerId) continue;
         if (f.role == 3) {
-            float k = VW / (float)gDst.w * cfg.dragSens / 100.0f;
+            float k = gCurVW / (float)gDst.w * cfg.dragSens / 100.0f;
             gDragX += (x - f.x) * k;
             gDragY += (y - f.y) * k;
         }
@@ -238,9 +239,15 @@ static void fingerMove(const SDL_TouchFingerEvent& e) {
         f.y = y;
     }
 }
+static int gClickFrames = 0;
 static void fingerUp(const SDL_TouchFingerEvent& e) {
     for (size_t i = 0; i < gFingers.size(); i++)
         if (gFingers[i].id == e.fingerId) {
+            const Finger& f = gFingers[i];
+            // ketukan singkat saat game berjalan = klik kiri mouse
+            if (gState == S_GAME && f.role == 3 && SDL_GetTicks() - f.t0 < 250 &&
+                fabsf(e.x * gOW - f.ox) + fabsf(e.y * gOH - f.oy) < 30.0f)
+                gClickFrames = 4;
             gFingers.erase(gFingers.begin() + (long)i);
             break;
         }
@@ -650,6 +657,195 @@ static void touchDrawOverlay() {
     }
 }
 
+
+// ---------------------------------------------------------------- GAME: menjalankan program Blitz asli dari platypus.exe
+struct GameSound : SoundBackend {
+    Audio& a;
+    explicit GameSound(Audio& x) : a(x) {}
+    uint32_t load(const std::string& p) override { return a.gLoad(p); }
+    void freeSound(uint32_t h) override { a.gFree(h); }
+    void setVolume(uint32_t h, float v) override { a.gSetVolume(h, v); }
+    void setLoop(uint32_t h) override { a.gSetLoop(h); }
+    uint32_t play(uint32_t h) override { return a.gPlay(h); }
+    void chVolume(uint32_t c, float v) override { a.gChVolume(c, v); }
+    void chPitch(uint32_t c, int hz) override { a.gChPitch(c, hz); }
+    void stop(uint32_t c) override { a.gStop(c); }
+};
+
+// SDL scancode -> kode tombol DirectInput yang dipakai Blitz
+static int sdlToDik(SDL_Scancode sc) {
+    static const int letters[26] = {30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50, 49, 24, 25, 16, 19, 31, 20, 22, 47, 17, 45, 21, 44};
+    int s = (int)sc;
+    if (s >= 4 && s <= 29) return letters[s - 4];
+    if (s >= 30 && s <= 38) return 2 + (s - 30);   // 1..9
+    if (s == 39) return 11;                          // 0
+    switch (s) {
+        case SDL_SCANCODE_UP: return 200;
+        case SDL_SCANCODE_DOWN: return 208;
+        case SDL_SCANCODE_LEFT: return 203;
+        case SDL_SCANCODE_RIGHT: return 205;
+        case SDL_SCANCODE_SPACE: return 57;
+        case SDL_SCANCODE_LCTRL: return 29;
+        case SDL_SCANCODE_RCTRL: return 157;
+        case SDL_SCANCODE_RETURN: return 28;
+        case SDL_SCANCODE_ESCAPE: return 1;
+    }
+    return 0;
+}
+
+static SDL_Texture* gGameTex = nullptr;
+static int gGameTexW = 0, gGameTexH = 0, gEscFrames = 0;
+
+static void makeGameTex(int w, int h) {
+    if (gGameTex) SDL_DestroyTexture(gGameTex);
+    SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, cfg.smooth ? "1" : "0");
+    gGameTex = SDL_CreateTexture(gRen, SDL_PIXELFORMAT_RGB888, SDL_TEXTUREACCESS_STREAMING, w, h);
+    SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "0");
+    gGameTexW = w;
+    gGameTexH = h;
+}
+
+// Dipanggil program Blitz tiap Flip: proses input, tampilkan frame.
+static void gameFlip(BBPlat& pl, VM& vm) {
+    gPend = Input();
+    SDL_Event e;
+    while (SDL_PollEvent(&e)) {
+        switch (e.type) {
+            case SDL_QUIT: gQuit = true; vm.halted = true; break;
+            case SDL_KEYDOWN: {
+                if (e.key.repeat) break;
+                SDL_Keycode k = e.key.keysym.sym;
+                if (k == SDLK_AC_BACK) { gPend.back = true; break; }
+                int d = sdlToDik(e.key.keysym.scancode);
+                if (d) pl.in.press(d);
+                break;
+            }
+            case SDL_KEYUP: { int d = sdlToDik(e.key.keysym.scancode); if (d) pl.in.release(d); break; }
+            case SDL_CONTROLLERDEVICEADDED: { SDL_GameController* c = SDL_GameControllerOpen(e.cdevice.which); if (c) gPads.push_back(c); break; }
+            case SDL_CONTROLLERDEVICEREMOVED: {
+                SDL_GameController* c = SDL_GameControllerFromInstanceID(e.cdevice.which);
+                if (c) { gPads.erase(std::remove(gPads.begin(), gPads.end(), c), gPads.end()); SDL_GameControllerClose(c); }
+                break;
+            }
+            case SDL_CONTROLLERBUTTONDOWN:
+                if (e.cbutton.button == SDL_CONTROLLER_BUTTON_START || e.cbutton.button == SDL_CONTROLLER_BUTTON_B) gPend.back = true;
+                break;
+            case SDL_FINGERDOWN: fingerDown(e.tfinger); break;
+            case SDL_FINGERMOTION: fingerMove(e.tfinger); break;
+            case SDL_FINGERUP: fingerUp(e.tfinger); break;
+            case SDL_APP_WILLENTERBACKGROUND: {
+                audio.pause(true);
+                SDL_Event w;
+                while (SDL_WaitEvent(&w)) {
+                    if (w.type == SDL_APP_DIDENTERFOREGROUND) break;
+                    if (w.type == SDL_QUIT) { gQuit = true; vm.halted = true; break; }
+                }
+                audio.pause(false);
+                break;
+            }
+            case SDL_RENDER_TARGETS_RESET:
+            case SDL_RENDER_DEVICE_RESET: gGameTexW = 0; makeFrame(); break;
+            default: break;
+        }
+    }
+    updateDst();
+    calcTouchLayout();
+    Input in;
+    int af = cfg.autoFire;
+    cfg.autoFire = 0;
+    gather(in);
+    cfg.autoFire = af;
+
+    // mouse relatif: game membaca selisih dari titik tengah yang ia set lewat MoveMouse
+    float stick = 12.0f * cfg.dragSens / 100.0f;
+    pl.in.mx = pl.in.cx + (int)lroundf(in.dx + in.ax * stick);
+    pl.in.my = pl.in.cy + (int)lroundf(in.dy + in.ay * stick);
+    if (gClickFrames > 0) gClickFrames--;
+    pl.in.mouse[1] = in.fire || gClickFrames > 0;
+    if (gPend.back || gPend.pause) gEscFrames = 3;
+    if (gEscFrames > 0) { pl.in.press(1); if (--gEscFrames == 0) pl.in.release(1); }
+
+    if (gGameTexW != pl.gfx.W || gGameTexH != pl.gfx.H || !gGameTex) {
+        gCurVW = pl.gfx.W;
+        gCurVH = pl.gfx.H;
+        makeGameTex(pl.gfx.W, pl.gfx.H);
+        updateDst();
+    }
+    SDL_UpdateTexture(gGameTex, nullptr, pl.gfx.front.px.data(), pl.gfx.W * 4);
+    SDL_SetRenderTarget(gRen, nullptr);
+    SDL_SetRenderDrawColor(gRen, 0, 0, 0, 255);
+    SDL_RenderClear(gRen);
+    SDL_RenderCopy(gRen, gGameTex, nullptr, &gDst);
+    touchDrawOverlay();
+    static Uint32 gfT = 0;
+    static int gfN = 0, gfShow = 0;
+    gfN++;
+    if (SDL_GetTicks() - gfT >= 500) { gfShow = gfN * 1000 / (int)std::max<Uint32>(1, SDL_GetTicks() - gfT); gfN = 0; gfT = SDL_GetTicks(); }
+    if (cfg.showFps) font.draw(gRen, 8, 8, "FPS " + std::to_string(gfShow), 2, 120, 255, 120, 255);
+    SDL_RenderPresent(gRen);
+}
+
+static bool readAll(const std::string& path, std::vector<uint8_t>& out) {
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return false;
+    uint8_t buf[65536];
+    size_t n;
+    out.clear();
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0) out.insert(out.end(), buf, buf + n);
+    fclose(f);
+    return true;
+}
+
+static void startGame() {
+    if (!gGameOk) { toast("FOLDER GAME BELUM LENGKAP"); return; }
+    std::string exeName;
+    for (auto& f : listFiles(gRoot, ".exe"))
+        if (lower(f).find("platypus") != std::string::npos) { exeName = f; break; }
+    if (exeName.empty()) { toast("SALIN PLATYPUS.EXE KE FOLDER GAME"); return; }
+    std::vector<uint8_t> exe;
+    if (!readAll(gRoot + exeName, exe)) { toast("GAGAL MEMBACA EXE"); return; }
+    Program P;
+    std::string err;
+    if (!loadProgram(exe, P, err)) { toast("EXE DITOLAK: " + err); return; }
+    exe.clear();
+    std::unordered_map<std::string, int> ids;
+    for (int i = 0; i < kNumImports; i++) ids[kImports[i].name] = i;
+    VM vm;
+    if (!decodeAll(P, ids, vm, err)) { toast("DEKODE GAGAL: " + err); return; }
+    const uint32_t MSZ = 64u << 20;
+    std::vector<uint8_t> mem(MSZ, 0);
+    vm.M = mem.data();
+    vm.MASK = MSZ - 1;
+    BBRuntime rt;
+    rt.init(&vm, &P);
+    rt.loadImage();
+    rt.gameRoot = gRoot;
+    BBPlat pl(rt);
+    pl.install();
+    GameSound gsnd(audio);
+    pl.snd = &gsnd;
+    pl.onFlip = [&]() { gameFlip(pl, vm); };
+    pl.onDelay = [](int ms) { SDL_Delay((Uint32)std::min(ms, 100)); };
+    pl.onIdle = []() { SDL_Delay(1); };
+    pl.onError = [](const std::string& m) { toast("ERROR GAME: " + m); };
+    rt.onMissing = [](const char* n, uint32_t, VM&) { SDL_Log("impor belum ada: %s", n); };
+
+    setState(S_GAME);
+    gCurVW = 640; gCurVH = 480;
+    gGameTexW = 0;
+    gEscFrames = 0; gClickFrames = 0;
+    SDL_RenderSetVSync(gRen, 0);   // kecepatan frame diatur oleh game sendiri
+    vm.R[ESP] = 32u << 20;
+    bool ok = vm.run(4, ~0ULL >> 1);
+    if (!ok && !vm.halted) toast("GAME BERHENTI: " + vm.fault);
+    SDL_RenderSetVSync(gRen, 1);
+    audio.stopAll();
+    audio.gReset();
+    if (gGameTex) { SDL_DestroyTexture(gGameTex); gGameTex = nullptr; }
+    gCurVW = VW; gCurVH = VH;
+    setState(S_MAIN);
+}
+
 // ---------------------------------------------------------------- menu builder
 static std::string onOff(int v) { return v ? "ON" : "OFF"; }
 static void stepInt(int& v, int d, int step, int lo, int hi) {
@@ -664,12 +860,7 @@ static void buildMenus() {
     mMain.step = 40;
     mMain.boxH = 34;
     mMain.items = {
-        {"GAME", nullptr, [](int d) {
-            if (d > 0) {
-                if (gProg.blob.empty()) toast(gProgErr.empty() ? "EXE BELUM DIMUAT" : gProgErr);
-                else toast("EXE OK (" + std::to_string(gProg.defs.size()) + " SIMBOL): BUTUH INTERPRETER");
-            }
-        }},
+        {"GAME", nullptr, [](int d) { if (d > 0) startGame(); }},
         {"TOUCH TEST", nullptr, [](int d) { if (d > 0) touchEnter(); }},
         {"ASSET VIEWER", nullptr, [](int d) { if (d > 0) viewerEnter(); }},
         {"SOUND TEST", nullptr, [](int d) { if (d > 0) soundEnter(); }},
@@ -753,20 +944,7 @@ int main(int argc, char** argv) {
     applySettings();
     makeFrame();
     buildMenus();
-    if (gGameOk) {
-        loadTex(gTitle, gRoot + "gfx/platypus title.bmp");
-        FILE* f = fopen((gRoot + "platypus.exe").c_str(), "rb");
-        if (f) {
-            fseek(f, 0, SEEK_END);
-            std::vector<uint8_t> exe((size_t)ftell(f));
-            fseek(f, 0, SEEK_SET);
-            if (!exe.empty() && fread(exe.data(), 1, exe.size(), f) == exe.size())
-                loadProgram(exe, gProg, gProgErr);
-            fclose(f);
-        } else {
-            gProgErr = "PLATYPUS.EXE TIDAK DITEMUKAN";
-        }
-    }
+    if (gGameOk) loadTex(gTitle, gRoot + "gfx/platypus title.bmp");
 
     Uint32 last = SDL_GetTicks(), fpsT = last;
     int fpsN = 0, fpsShow = 0;
@@ -820,6 +998,7 @@ int main(int argc, char** argv) {
             case S_SOUND: soundUpdate(in); break;
             case S_TOUCH: touchUpdate(in, dt); break;
             case S_LEVELS: levelsUpdate(in); break;
+            case S_GAME: break;
         }
 
         // ---- render ke frame virtual
@@ -854,6 +1033,7 @@ int main(int argc, char** argv) {
             case S_SOUND: soundDraw(); break;
             case S_TOUCH: touchDrawWorld(); break;
             case S_LEVELS: levelsDraw(); break;
+            case S_GAME: break;
         }
         if (SDL_GetTicks() < gToastUntil) {
             int w = font.width(gToast, 2) + 24;

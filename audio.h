@@ -2,6 +2,7 @@
 #include <SDL.h>
 #include <cstdint>
 #include <cstdlib>
+#include <deque>
 #include <string>
 #include <vector>
 
@@ -43,7 +44,7 @@ public:
     }
 
     // Decode file OGG ke PCM stereo 44100 Hz.
-    bool load(const std::string& path, Pcm& out) {
+    bool load(const std::string& path, Pcm& out, int* origRate = nullptr) {
         short* data = nullptr;
         int ch = 0, rate = 0;
         int n = stb_vorbis_decode_filename(path.c_str(), &ch, &rate, &data);
@@ -63,6 +64,7 @@ public:
             out.s[i * 2 + 1] = r;
         }
         free(data);
+        if (origRate) *origRate = rate;
         return true;
     }
 
@@ -104,6 +106,51 @@ public:
         SDL_UnlockAudioDevice(dev_);
     }
 
+
+    // ---- API suara bergaya Blitz (LoadSound/PlaySound/ChannelVolume/...) untuk game ----
+    uint32_t gLoad(const std::string& path) {
+        GSound s;
+        s.path = path;
+        std::string l = path;
+        for (auto& c : l) c = (char)tolower((unsigned char)c);
+        s.music = l.find("music") != std::string::npos;
+        gs_.push_back(std::move(s));
+        return (uint32_t)gs_.size();
+    }
+    void gFree(uint32_t h) { (void)h; }  // dibiarkan (ringan); PCM dilepas saat keluar
+    void gSetVolume(uint32_t h, float v) { if (h && h <= gs_.size()) gs_[h - 1].vol = v; }
+    void gSetLoop(uint32_t h) { if (h && h <= gs_.size()) gs_[h - 1].loop = true; }
+    uint32_t gPlay(uint32_t h) {
+        if (!dev_ || !h || h > gs_.size()) return 0;
+        GSound& s = gs_[h - 1];
+        if (!s.loaded) {
+            if (!load(s.path, s.pcm, &s.rate)) { s.loaded = true; s.pcm.s.clear(); return 0; }
+            s.loaded = true;
+        }
+        if (s.pcm.s.empty()) return 0;
+        SDL_LockAudioDevice(dev_);
+        int slot = -1;
+        for (int i = 0; i < 32; i++) if (!ch_[i].p) { slot = i; break; }
+        if (slot < 0) slot = (nextSteal_++) % 32;
+        Chan& c = ch_[slot];
+        c.p = &s.pcm; c.pos = 0; c.rate = 1.0; c.vol = s.vol; c.loop = s.loop; c.music = s.music; c.baseRate = s.rate > 0 ? s.rate : 44100;
+        SDL_UnlockAudioDevice(dev_);
+        return (uint32_t)slot + 1;
+    }
+    void gChVolume(uint32_t c, float v) { if (dev_ && c && c <= 32) { SDL_LockAudioDevice(dev_); ch_[c - 1].vol = v; SDL_UnlockAudioDevice(dev_); } }
+    void gChPitch(uint32_t c, int hz) {
+        if (dev_ && c && c <= 32 && hz > 0) { SDL_LockAudioDevice(dev_); ch_[c - 1].rate = (double)hz / ch_[c - 1].baseRate; SDL_UnlockAudioDevice(dev_); }
+    }
+    void gStop(uint32_t c) { if (dev_ && c && c <= 32) { SDL_LockAudioDevice(dev_); ch_[c - 1].p = nullptr; SDL_UnlockAudioDevice(dev_); } }
+    void gReset() {
+        if (!dev_) return;
+        SDL_LockAudioDevice(dev_);
+        for (auto& c : ch_) c.p = nullptr;
+        SDL_UnlockAudioDevice(dev_);
+        gs_.clear();
+    }
+    void pause(bool p) { if (dev_) SDL_PauseAudioDevice(dev_, p ? 1 : 0); }
+
     void setVolumes(int music, int sfx) {
         if (dev_) SDL_LockAudioDevice(dev_);
         mv_ = music / 100.0f;
@@ -141,6 +188,17 @@ private:
                 r += (int)(x.p->s[x.pos * 2 + 1] * sv_);
                 x.pos++;
             }
+            for (auto& c : ch_) {
+                if (!c.p) continue;
+                size_t idx = (size_t)c.pos;
+                if (idx >= c.p->frames()) {
+                    if (c.loop) { c.pos = 0; idx = 0; } else { c.p = nullptr; continue; }
+                }
+                float g = c.vol * (c.music ? mv_ : sv_);
+                l += (int)(c.p->s[idx * 2] * g);
+                r += (int)(c.p->s[idx * 2 + 1] * g);
+                c.pos += c.rate;
+            }
             if (l > 32767) l = 32767; else if (l < -32768) l = -32768;
             if (r > 32767) r = 32767; else if (r < -32768) r = -32768;
             out[i * 2] = (int16_t)l;
@@ -148,6 +206,22 @@ private:
         }
     }
 
+    struct GSound {
+        std::string path;
+        Pcm pcm;
+        bool loaded = false, loop = false, music = false;
+        float vol = 1.0f;
+        int rate = 44100;
+    };
+    struct Chan {
+        const Pcm* p = nullptr;
+        double pos = 0, rate = 1.0, baseRate = 44100;
+        float vol = 1.0f;
+        bool loop = false, music = false;
+    };
+    std::deque<GSound> gs_;
+    Chan ch_[32];
+    int nextSteal_ = 0;
     SDL_AudioDeviceID dev_ = 0;
     Voice v_[16];
     Voice mus_;
